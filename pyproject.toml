@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paa"
+version = "0.0.1"
+description = "Read and write PAA textures of Bohemia Interactive's games (Arma, DayZ), with numpy and Pillow"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "yuvalino" }]
+keywords = ["paa", "pac", "texture", "dxt", "dayz", "arma", "bohemia", "modding", "pillow", "numpy"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Games/Entertainment",
+    "Topic :: Multimedia :: Graphics :: Graphics Conversion",
+]
+dependencies = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/yuvalino/paa"
+Issues = "https://github.com/yuvalino/paa/issues"
+
+[project.optional-dependencies]
+pillow = ["pillow>=9"]
+lzo = ["python-lzo>=1.15"]
+all = ["pillow>=9", "python-lzo>=1.15"]
+dev = ["pytest", "pillow>=9", "python-lzo>=1.15"]
+
+[project.scripts]
+paa = "paa.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
