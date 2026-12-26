@@ -1,13 +1,16 @@
 """LZSS packing as the game's tools do it: a 4096 byte window that starts out filled with spaces,
 matches of 3 to 18 bytes found through a binary search tree, then a 4 byte sum of the data.
 
-The matches chosen are those of the classic tree-based encoder, so the stream comes out the same.
+The streams of one file are not independent: the last part of the window (the look-ahead and
+its mirrored tail, 35 bytes) is carried from one stream to the next, and decides between
+equally long matches near the end of a short stream.  Pass the same :class:`LzssState` to the
+calls for a file's mipmaps, largest first; without one the carried bytes are zero.
 """
 from __future__ import annotations
 
 import struct
 
-__all__ = ["lzss_pack"]
+__all__ = ["lzss_pack", "LzssState", "advance_state"]
 
 _N = 4096
 _F = 18
@@ -15,10 +18,35 @@ _THRESHOLD = 2
 _NIL = _N
 
 
-def lzss_pack(data: bytes, signed_sum: bool = True) -> bytes:
+class LzssState:
+    """The window bytes carried from one packed stream to the next."""
+
+    def __init__(self) -> None:
+        self.tail = bytearray(_F + _F - 1)
+
+
+def advance_state(state: LzssState, data: bytes) -> None:
+    """Leave ``state`` as packing ``data`` would, without packing (fast)."""
+    tail = state.tail
+    n = len(data)
+    head = min(_F, n)
+    tail[:head] = data[:head]
+    # byte j >= 18 lands at ring position (j - 18) & 4095; only 4078..4095 and
+    # 0..16 (mirrored at 4096..4112) are kept.  The last write to each wins.
+    for j in range(max(_F, n - _N), n):
+        s = (j - _F) & (_N - 1)
+        if s >= _N - _F:
+            tail[s - (_N - _F)] = data[j]
+        elif s < _F - 1:
+            tail[_F + s] = data[j]
+
+
+def lzss_pack(data: bytes, signed_sum: bool = True, state: LzssState | None = None) -> bytes:
     """Pack ``data``.  ``signed_sum`` sums the bytes as signed values (textures do)."""
     n_in = len(data)
-    text = bytearray(b" " * (_N + _F - 1))
+    if state is None:
+        state = LzssState()
+    text = bytearray(b" " * (_N - _F)) + state.tail
     lson = [_NIL] * (_N + 1)
     rson = [_NIL] * (_N + 257)
     dad = [_NIL] * (_N + 1)
@@ -148,6 +176,7 @@ def lzss_pack(data: bytes, signed_sum: bool = True) -> bytes:
                     insert(r)
         if code_ptr > 1:
             out += code[:code_ptr]
+    state.tail[:] = text[_N - _F:]
     if signed_sum:
         total = sum(data) - 256 * sum(1 for b in data if b >= 128)
     else:

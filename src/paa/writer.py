@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from . import dxt
-from ._lzss import lzss_pack
+from ._lzss import LzssState, lzss_pack
 from .codec import Format, PaaError
 from .file import Mipmap, Paa
 from .hints import DEFAULT, Hint, hint_for
@@ -178,6 +178,7 @@ def encode(image, name: str | os.PathLike | None = None, *, hint: Hint | None = 
 
     weights = dxt.WEIGHTS[hint.error_metrics.lower()]
     levels: list[Mipmap] = []
+    packing = LzssState()                    # shared by the levels of the file
     while True:
         lh, lw = src.shape[:2]
         level = swizzle(apply_filter(src, hint.mipmap_filter), codes)
@@ -196,7 +197,7 @@ def encode(image, name: str | os.PathLike | None = None, *, hint: Hint | None = 
                 if len(small) < len(data):
                     stored, packed = small, True
         else:
-            stored = lzss_pack(data)
+            stored = lzss_pack(data, state=packing)
         levels.append(Mipmap(lw, lh, stored, packed, fmt, data))
         if not mipmaps or len(levels) >= 13 or lw % 2 or lh % 2:
             break
