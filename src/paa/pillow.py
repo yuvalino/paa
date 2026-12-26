@@ -35,20 +35,33 @@ def _accept(prefix: bytes) -> bool:
 class PaaImageFile(ImageFile.ImageFile):
     format = "PAA"
     format_description = "Bohemia Interactive texture"
+    _pixels: bytes | None = None         # decoded, until load() hands them over; None after unpickling
 
     def _open(self) -> None:
         try:
             tex = read(self.fp.read())
         except ValueError as e:
             raise SyntaxError(str(e)) from None
-        pixels = tex.to_numpy()
         self._size = (tex.width, tex.height)
         self._mode = "RGBA"
         self.info.update(paa_format=tex.format.name, mipmaps=len(tex.mipmaps), average_color=tex.average_color,
                          max_color=tex.max_color, swizzle=tex.swizzle, flags=tex.flags)
-        self.fp = io.BytesIO(np.ascontiguousarray(pixels).tobytes())
-        self.tile = [ImageFile._Tile("raw", (0, 0) + self.size, 0, ("RGBA", 0, 1))] if hasattr(ImageFile, "_Tile") \
-            else [("raw", (0, 0) + self.size, 0, ("RGBA", 0, 1))]
+        self._pixels = tex.to_numpy().tobytes()
+
+    def load(self):
+        if self._pixels is not None:
+            # hand Pillow the decoded pixels in place of the file, which is closed if Pillow opened it
+            if self.fp and self._exclusive_fp:
+                self.fp.close()
+            self.fp = io.BytesIO(self._pixels)
+            self._pixels = None
+            self.tile = [("raw", (0, 0) + self.size, 0, ("RGBA", 0, 1))]
+        return super().load()
+
+    def load_seek(self, pos: int) -> None:
+        """Having this method keeps Pillow from memory-mapping the file on disk: for a "raw" tile it
+        would take the bytes of the .paa itself as the pixels."""
+        self.fp.seek(pos)
 
 
 def _save(im: Image.Image, fp, filename) -> None:

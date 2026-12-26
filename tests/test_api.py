@@ -1,4 +1,5 @@
 import io
+import pickle
 
 import numpy as np
 import pytest
@@ -149,6 +150,29 @@ def test_pillow_plugin(tmp_path):
     assert paa.read(tmp_path / "p_co.paa").to_pil().size == (64, 64)
 
 
+@pytest.mark.parametrize("name, picture", [
+    ("p_co.paa", gradient(64, 64)),
+    ("p_ca.paa", gradient(64, 64, alpha=(np.arange(64, dtype=np.uint8) * 4)[None, :].repeat(64, 0))),
+    ("p_4444.paa", gradient(64, 64)),
+    # stored 4x4: the file is larger than its pixels, so mapping it by mistake raises no error
+    ("p_mco.paa", np.full((64, 64, 3), (200, 40, 90), np.uint8)),
+])
+@pytest.mark.filterwarnings("error")
+def test_pillow_opens_the_decoded_pixels(tmp_path, name, picture):
+    path = tmp_path / name
+    paa.write(path, picture)
+    want = paa.read(path).to_numpy()
+    with Image.open(path) as img:
+        assert np.array_equal(np.asarray(img), want)
+    with open(path, "rb") as f:
+        assert np.array_equal(np.asarray(Image.open(f)), want)
+        assert not f.closed                                  # the caller's file stays open
+    assert np.array_equal(np.asarray(Image.open(io.BytesIO(path.read_bytes()))), want)
+    with Image.open(path) as img:
+        assert np.array_equal(np.asarray(pickle.loads(pickle.dumps(img))), want)
+    path.unlink()                                            # nothing keeps the file open
+
+
 def test_command_line(tmp_path, capsys):
     Image.fromarray(gradient(32, 32), "RGBA").save(tmp_path / "c_ca.png")
     assert main(["convert", str(tmp_path / "c_ca.png")]) == 0
@@ -162,8 +186,7 @@ def test_command_line(tmp_path, capsys):
 
 
 def test_compiled_and_numpy_compression_agree():
-    if not dxt.accelerated():
-        pytest.skip("numba is not installed")
+    assert dxt.accelerated()             # numba is a requirement
     rng = np.random.default_rng(3)
     pictures = []
     noise = rng.integers(0, 256, (32, 32, 4), dtype=np.uint8)
