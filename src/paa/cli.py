@@ -44,7 +44,7 @@ def _pillow():
     try:
         from PIL import Image
     except ImportError:
-        raise PaaError("reading and writing other picture formats needs Pillow (pip install paa[pillow])") from None
+        raise PaaError("reading and writing other picture formats needs Pillow") from None
     return Image
 
 

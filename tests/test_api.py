@@ -159,3 +159,28 @@ def test_command_line(tmp_path, capsys):
     assert main(["convert", str(tmp_path / "c_ca.paa"), str(tmp_path / "back.png"), "--level", "1"]) == 0
     assert Image.open(tmp_path / "back.png").size == (16, 16)
     assert main(["info", str(tmp_path / "nothing.paa")]) == 1
+
+
+def test_compiled_and_numpy_compression_agree():
+    if not dxt.accelerated():
+        pytest.skip("numba is not installed")
+    rng = np.random.default_rng(3)
+    pictures = []
+    noise = rng.integers(0, 256, (32, 32, 4), dtype=np.uint8)
+    pictures.append(noise)
+    few = rng.integers(0, 4, (32, 32, 4), dtype=np.uint8) * 60                # blocks of few colours, many ties
+    few[..., 3] = rng.choice(np.array([0, 100, 200, 255], np.uint8), (32, 32))
+    pictures.append(few)
+    smooth = gradient(32, 32, alpha=(np.arange(32, dtype=np.uint8) * 8)[None, :].repeat(32, 0))
+    pictures.append(smooth)
+    opaque = noise.copy()
+    opaque[..., 3] = 255
+    pictures.append(opaque)
+    for img in pictures:
+        blocks = dxt._blocks(img)
+        for weights in dxt.WEIGHTS.values():
+            for force in (False, True):
+                slow = dxt._each_distinct(blocks, lambda part: dxt._colour_blocks_some(part, force, weights), 8)
+                assert np.array_equal(dxt._colour_blocks(blocks, force, weights), slow)
+        alpha = blocks[:, :, 3]
+        assert np.array_equal(dxt._alpha_blocks(alpha), dxt._each_distinct(alpha, dxt._alpha_blocks_some, 8))

@@ -18,8 +18,7 @@ a Pillow plug-in and a command line. What it writes is what the game's own conve
 </div>
 
 ```
-pip install paa              # numpy only
-pip install paa[all]         # with Pillow and LZO
+pip install paa
 ```
 
 Python 3.10 or later.
@@ -90,13 +89,9 @@ For the same picture and name, the bytes are the same as `ImageToPAA.exe` writes
 mipmaps, the tags and the compressed streams. That is checked on every suffix (the test data holds
 pairs of pictures and converter output).
 
-Two things to know:
-
-- Large DXT levels are LZO-compressed, which needs `python-lzo` (`pip install paa[lzo]`; LZO is
-  GPL software). Without it those levels are stored as they are: the file is larger, and every
-  reader takes it. `paa.lzo_available()` tells which you have.
-- Compression in pure numpy is slower than the native tool: about 3 seconds for a 512x512
-  satellite picture, well under a second for flat ones.
+Block compression is a search over many candidates per block. It runs compiled (with numba) and
+on all cores: about 50 ms for a 512x512 picture. The first use after installing takes a few
+seconds longer while it compiles.
 
 ## Pillow
 
@@ -130,7 +125,7 @@ paa convert rock_co.paa m3.png --level 3
 |---|---|
 | `paa.file` | the container: tags, mipmaps, reading and `to_bytes()` |
 | `paa.codec` | pixel formats and decoding |
-| `paa.dxt` | DXT1 / DXT3 / DXT5 compression |
+| `paa.dxt` | DXT1 / DXT3 / DXT5 compression (compiled when numba is there) |
 | `paa.transform` | halving, per-level filters, channel swizzle, average colour |
 | `paa.hints` | the suffix rules |
 | `paa.pillow` | the Pillow plug-in |

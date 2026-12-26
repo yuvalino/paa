@@ -17,9 +17,23 @@ All rounding is single-precision round-half-to-even, which is what makes the res
 """
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
-__all__ = ["WEIGHTS", "encode_dxt1", "encode_dxt3", "encode_dxt5", "binarise_alpha"]
+__all__ = ["WEIGHTS", "encode_dxt1", "encode_dxt3", "encode_dxt5", "binarise_alpha", "accelerated"]
+
+try:                                    # the same search, compiled
+    if os.environ.get("PAA_NO_JIT"):
+        raise ImportError
+    from . import _jit
+except Exception:                       # numba missing, or unusable on this machine
+    _jit = None
+
+
+def accelerated() -> bool:
+    """Whether block compression runs compiled (numba is installed) rather than in numpy."""
+    return _jit is not None
 
 #: channel weights (R, G, B) of the error metrics
 WEIGHTS = {"eye": (5, 9, 2), "distance": (5, 5, 5), "distancexy": (5, 5, 0)}
@@ -41,6 +55,7 @@ _TO5 = _rn(np.arange(256, dtype=_F) * _f32(0x3DF8F8F9))          # 31 / 255
 _TO6 = _rn(np.arange(256, dtype=_F) * _f32(0x3E7CFCFD))          # 63 / 255
 _FROM5 = _rn(np.arange(32, dtype=_F) * _F(8.2258062))
 _FROM6 = _rn(np.arange(64, dtype=_F) * _F(4.0476189))
+_TO5_64, _TO6_64, _FROM5_64, _FROM6_64 = (t.astype(np.int64) for t in (_TO5, _TO6, _FROM5, _FROM6))
 
 
 def _to565(rgb: np.ndarray) -> np.ndarray:
@@ -186,7 +201,7 @@ def _distinct(keys: np.ndarray, weight: np.ndarray):
 # colour blocks
 # --------------------------------------------------------------------------
 
-def _colour_blocks(px: np.ndarray, force_opaque: bool, weights) -> np.ndarray:
+def _colour_blocks_some(px: np.ndarray, force_opaque: bool, weights) -> np.ndarray:
     """``px`` (N, 16, 4) uint8 R, G, B, A -> (N, 8) uint8 colour blocks."""
     n_blocks = px.shape[0]
     wr, wg, wb = (int(v) for v in weights)
@@ -235,17 +250,28 @@ def _colour_blocks(px: np.ndarray, force_opaque: bool, weights) -> np.ndarray:
     if sel.size:
         best[sel] = error(sel, _pal4(_to888(c0[sel]), _to888(c1[sel])))
 
-    def attempt(sel, a, b, four: bool):
-        """Try end points (a, b) of the blocks ``sel``; keep them where strictly better."""
+    def distances(sel, entries):
+        """(M, 16, P): weighted squared distance of each pixel of the blocks ``sel`` to each of
+        ``entries`` (M, P, 3)."""
+        d = rgbw[sel][:, :, None, :] - (entries * wv)[:, None, :, :]
+        return np.einsum("mpkc,mpkc->mpk", d, d)
+
+    def attempt(sel, a, b, da, db, four: bool):
+        """Try end points (a, b) of the blocks ``sel``; keep them where strictly better.
+        ``da``, ``db`` (M, 16) are the pixels' distances to the two end points."""
         nonlocal best, c0, c1
         if not sel.size:
             return
         if four:
             p, q = np.maximum(a, b), np.minimum(a, b)
-            e = error(sel, _pal4(_to888(p), _to888(q)))
+            e0, e1 = _to888(p), _to888(q)
+            d = e1 - e0
+            t = np.where(d >= 0, (d + 1) // 3, -((1 - d) // 3))
+            between = distances(sel, np.stack([e0 + t, e1 - t], 1)).min(2)
         else:
             p, q = np.minimum(a, b), np.maximum(a, b)
-            e = error(sel, _pal3(_to888(p), _to888(q)))
+            between = distances(sel, ((_to888(p) + _to888(q)) >> 1)[:, None, :])[:, :, 0]
+        e = (np.minimum(np.minimum(da, db), between) * counted[sel]).sum(1, dtype=np.int64)
         better = e < best[sel]
         idx = sel[better]
         best[idx] = e[better]
@@ -265,15 +291,19 @@ def _colour_blocks(px: np.ndarray, force_opaque: bool, weights) -> np.ndarray:
     colours = np.take_along_axis(c565, order, 1)
     n565 = np.where(all_t, 0, n565)
 
-    for i in range(int(n565.max()) if n_blocks else 0):
+    most = int(n565.max()) if n_blocks else 0
+    if most:
+        own = distances(every, _to888(colours[:, :most]))          # to each of the block's colours
+    for i in range(most):
         for j in range(i + 1):
             live = (n565 > i) & (best > 0)
             sel = every[live & has_t]
-            attempt(sel, colours[sel, i], colours[sel, j], False)
+            attempt(sel, colours[sel, i], colours[sel, j], own[sel, :, i], own[sel, :, j], False)
             sel = every[live & ~has_t]
-            attempt(sel, colours[sel, i], colours[sel, j], True)
+            attempt(sel, colours[sel, i], colours[sel, j], own[sel, :, i], own[sel, :, j], True)
             if not force_opaque:
-                attempt(sel, colours[sel, i], colours[sel, j], False)
+                attempt(sel, colours[sel, i], colours[sel, j], own[sel, :, i], own[sel, :, j], False)
+    del colours
 
     # ---- move each end point channel one step outwards
     limits = np.array([31, 63, 31], dtype=np.int32)
@@ -284,25 +314,33 @@ def _colour_blocks(px: np.ndarray, force_opaque: bool, weights) -> np.ndarray:
     hi0 = np.clip(np.where(up0, x0 + 1, x0), 0, limits)
     lo1 = np.clip(np.where(up1, x1, x1 - 1), 0, limits)
     hi1 = np.clip(np.where(up1, x1 + 1, x1), 0, limits)
-    one0, one1 = lo0 == hi0, lo1 == hi1          # a range of a single value is visited once
-    shifts = np.array([11, 5, 0], dtype=np.int32)
-    for combo in range(64):
-        bits = [(combo >> s) & 1 for s in (5, 4, 3, 2, 1, 0)]      # r0 g0 b0 r1 g1 b1
-        skip = np.zeros(n_blocks, dtype=bool)
-        a = np.zeros(n_blocks, dtype=np.int32)
-        b = np.zeros(n_blocks, dtype=np.int32)
-        for ch in range(3):
-            if bits[ch]:
-                skip |= one0[:, ch]
-            if bits[3 + ch]:
-                skip |= one1[:, ch]
-            a |= (hi0[:, ch] if bits[ch] else lo0[:, ch]) << shifts[ch]
-            b |= (hi1[:, ch] if bits[3 + ch] else lo1[:, ch]) << shifts[ch]
-        sel = every[~skip & ~has_t]
-        attempt(sel, a[sel], b[sel], True)
-        if not force_opaque:
-            sel = every[~skip]
-            attempt(sel, a[sel], b[sel], False)
+
+    def corners(lo, hi):
+        """The 8 end points of a range per channel (r, g, b bits, r highest), and for each
+        whether it repeats another because a range holds a single value."""
+        cols = np.zeros((n_blocks, 8), dtype=np.int32)
+        again = np.zeros((n_blocks, 8), dtype=bool)
+        for k in range(8):
+            for ch, shift in enumerate((11, 5, 0)):
+                if (k >> (2 - ch)) & 1:
+                    cols[:, k] |= hi[:, ch] << shift
+                    again[:, k] |= lo[:, ch] == hi[:, ch]
+                else:
+                    cols[:, k] |= lo[:, ch] << shift
+        return cols, again
+
+    ends0, again0 = corners(lo0, hi0)
+    ends1, again1 = corners(lo1, hi1)
+    near0 = distances(every, _to888(ends0))
+    near1 = distances(every, _to888(ends1))
+    for k0 in range(8):
+        for k1 in range(8):
+            fresh = ~(again0[:, k0] | again1[:, k1])
+            sel = every[fresh & ~has_t]
+            attempt(sel, ends0[sel, k0], ends1[sel, k1], near0[sel, :, k0], near1[sel, :, k1], True)
+            if not force_opaque:
+                sel = every[fresh]
+                attempt(sel, ends0[sel, k0], ends1[sel, k1], near0[sel, :, k0], near1[sel, :, k1], False)
 
     # ---- indices
     three = c0 <= c1
@@ -344,7 +382,7 @@ def _alpha6(a0: np.ndarray, a1: np.ndarray) -> np.ndarray:
     return np.concatenate([a0[:, None], a1[:, None], mid, z[:, None], z[:, None] + 255], 1)
 
 
-def _alpha_blocks(alpha: np.ndarray) -> np.ndarray:
+def _alpha_blocks_some(alpha: np.ndarray) -> np.ndarray:
     """``alpha`` (N, 16) uint8 -> (N, 8) uint8 interpolated-alpha blocks."""
     n_blocks = alpha.shape[0]
     a = alpha.astype(np.int32)
@@ -385,6 +423,37 @@ def _alpha_blocks(alpha: np.ndarray) -> np.ndarray:
     out[:, 1] = a1
     out[:, 2:] = bits.astype("<u8").view(np.uint8).reshape(-1, 8)[:, :6]
     return out
+
+
+_PIECE = 8192          # blocks worked on at a time
+
+
+def _each_distinct(rows: np.ndarray, work, width: int) -> np.ndarray:
+    """``work`` on the distinct rows of ``rows`` (N, ...), a piece at a time; the result (N, width)
+    for all rows.  Pictures with flat areas repeat the same block many times."""
+    flat = np.ascontiguousarray(rows.reshape(rows.shape[0], -1))
+    keys = flat.view(np.dtype((np.void, flat.shape[1]))).reshape(-1)
+    _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+    distinct = rows[first]
+    out = np.empty((distinct.shape[0], width), dtype=np.uint8)
+    for at in range(0, distinct.shape[0], _PIECE):
+        out[at:at + _PIECE] = work(distinct[at:at + _PIECE])
+    return out[inverse.reshape(-1)]
+
+
+def _colour_blocks(px: np.ndarray, force_opaque: bool, weights) -> np.ndarray:
+    """``px`` (N, 16, 4) uint8 R, G, B, A -> (N, 8) uint8 colour blocks."""
+    if _jit is not None:
+        return _jit.colour_blocks(np.ascontiguousarray(px), bool(force_opaque), np.array(weights, dtype=np.int64),
+                                  _TO5_64, _TO6_64, _FROM5_64, _FROM6_64)
+    return _each_distinct(px, lambda part: _colour_blocks_some(part, force_opaque, weights), 8)
+
+
+def _alpha_blocks(alpha: np.ndarray) -> np.ndarray:
+    """``alpha`` (N, 16) uint8 -> (N, 8) uint8 interpolated-alpha blocks."""
+    if _jit is not None:
+        return _jit.alpha_blocks(np.ascontiguousarray(alpha))
+    return _each_distinct(alpha, _alpha_blocks_some, 8)
 
 
 # --------------------------------------------------------------------------
