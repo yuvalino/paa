@@ -16,7 +16,7 @@ from .file import Mipmap, Paa, read
 from .hints import DEFAULT, HINTS, Hint, hint_for
 from .writer import as_rgba, encode, lzo_available, write
 
-__version__ = "0.0.1"
+__version__ = "0.0.2"
 
 __all__ = ["Paa", "Mipmap", "Format", "PaaError", "read", "write", "encode", "as_rgba", "Hint", "HINTS",
            "DEFAULT", "hint_for", "lzo_available", "__version__"]
